@@ -1,4 +1,11 @@
-use std::{cell::RefCell, net::Ipv4Addr, sync::Arc, thread, time::Duration};
+use std::{
+    cell::RefCell,
+    io::ErrorKind,
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey,
@@ -133,9 +140,24 @@ fn discovery_port(probe: &[u8; 32]) -> u16 {
     40_000 + u16::from_le_bytes([probe[0], probe[1]]) % 9_000
 }
 
+/// Windows reports a closed destination port or an oversized datagram as an error of the next
+/// read. The socket still works, so neither may end the discovery.
+async fn receive_datagram(socket: &UdpSocket, buffer: &mut [u8]) -> Option<(usize, SocketAddr)> {
+    const WSAEMSGSIZE: i32 = 10040;
+    loop {
+        match socket.recv_from(buffer).await {
+            Ok(datagram) => return Some(datagram),
+            Err(error)
+                if error.kind() == ErrorKind::ConnectionReset
+                    || error.raw_os_error() == Some(WSAEMSGSIZE) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 async fn announce_on_lan(socket: UdpSocket, probe: [u8; 32], quic_port: u16) {
     let mut request = [0; 33];
-    while let Ok((length, guest)) = socket.recv_from(&mut request).await {
+    while let Some((length, guest)) = receive_datagram(&socket, &mut request).await {
         if request.get(..length) == Some(&probe[..]) {
             let _ = socket.send_to(&quic_port.to_le_bytes(), guest).await;
         }
@@ -151,7 +173,7 @@ async fn find_on_lan(probe: &[u8; 32], host: &EndpointAddr) -> Option<EndpointAd
     }
     let mut response = [0; 3];
     loop {
-        let (length, source) = socket.recv_from(&mut response).await.ok()?;
+        let (length, source) = receive_datagram(&socket, &mut response).await?;
         if length == 2 && source.port() == port {
             let quic_port = u16::from_le_bytes([response[0], response[1]]);
             if quic_port != 0 {
@@ -219,7 +241,7 @@ fn start_worker(
                     result = run(session, label, revisions, cursors, &events, local, use_lan) => result,
                 };
                 if let Err(message) = result {
-                    let _ = events.try_send(Event::Failed(message.into()));
+                    let _ = events.try_send(Event::Failed(message));
                 }
             });
         })
@@ -235,7 +257,7 @@ async fn run(
     events: &mpsc::Sender<Event>,
     local: Option<MemoryLookup>,
     use_lan: bool,
-) -> SessionResult<()> {
+) -> Result<(), String> {
     let relay = if local.is_none() {
         std::env::var("GODPDF_RELAY_URL")
             .ok()
@@ -375,13 +397,15 @@ async fn run(
                 } else {
                     fallback.clone()
                 };
-                match timeout(AUTH_TIMEOUT, endpoint.connect(target, ALPN)).await {
+                let cause = match timeout(AUTH_TIMEOUT, endpoint.connect(target, ALPN)).await {
                     Ok(Ok(connection)) => break connection,
-                    _ if Instant::now() + RETRY_DELAY >= deadline => {
-                        return Err("No shared PDF found for this code");
-                    }
-                    _ => sleep(RETRY_DELAY).await,
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => "the host did not answer".into(),
+                };
+                if Instant::now() + RETRY_DELAY >= deadline {
+                    return Err(format!("No shared PDF found for this code: {cause}"));
                 }
+                sleep(RETRY_DELAY).await;
             };
             let (send, recv, host_label, document) = timeout(TRANSFER_TIMEOUT, async {
                 let (mut send, mut recv) = connection
@@ -405,11 +429,12 @@ async fn run(
 
     // Turns alternate, so both peers agree on the last PDF exchanged in either direction.
     let exchanged = RefCell::new(exchanged);
-    tokio::select! {
+    let result = tokio::select! {
         result = read_revisions(recv, events, &exchanged) => result,
         result = write_revisions(send, revisions, &exchanged) => result,
         result = exchange_cursors(&connection, cursors, events) => result,
-    }
+    };
+    Ok(result?)
 }
 
 async fn exchange_cursors(
@@ -720,6 +745,63 @@ mod tests {
         assert!(next(&mut guest_events).await.is_none());
     }
 
+    async fn loopback_socket() -> UdpSocket {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+    }
+
+    /// The guest probes its own computer, where no host listens, before a LAN reply arrives.
+    #[tokio::test(flavor = "current_thread")]
+    async fn lan_reply_survives_a_closed_port_and_an_oversized_datagram() {
+        let guest = loopback_socket().await;
+        let host = loopback_socket().await;
+        let closed = loopback_socket().await.local_addr().unwrap();
+        let guest_addr = guest.local_addr().unwrap();
+        guest.send_to(&[0; 32], closed).await.unwrap();
+        host.send_to(&[0; 64], guest_addr).await.unwrap();
+        host.send_to(&[1, 2], guest_addr).await.unwrap();
+
+        let mut response = [0; 3];
+        let reply = timeout(Duration::from_secs(2), async {
+            loop {
+                let (length, source) = receive_datagram(&guest, &mut response).await?;
+                // Unix truncates an oversized datagram instead of reporting an error.
+                if length == 2 {
+                    return Some((length, source));
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply, Some((2, host.local_addr().unwrap())));
+        assert_eq!(response[..2], [1, 2]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_keeps_answering_after_a_guest_leaves() {
+        let probe = [7; 32];
+        let host = loopback_socket().await;
+        let host_addr = host.local_addr().unwrap();
+        let departed = loopback_socket().await;
+        departed.send_to(&probe, host_addr).await.unwrap();
+        drop(departed);
+        let guest = loopback_socket().await;
+        let exchange = async {
+            sleep(Duration::from_millis(100)).await;
+            guest.send_to(&probe, host_addr).await.unwrap();
+            let mut response = [0; 3];
+            let (length, _) = guest.recv_from(&mut response).await.unwrap();
+            assert_eq!(response[..length], 4242u16.to_le_bytes());
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = announce_on_lan(host, probe, 4242) => panic!("host stopped answering"),
+                _ = exchange => {}
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn sender_drop_cancels_pending_accept() {
         let (host, mut events, _cursor) = start_worker(
@@ -797,5 +879,20 @@ mod network_tests {
             _ => panic!("unexpected event"),
         }
         println!("joined after {:?}", joined.elapsed());
+    }
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "needs internet, takes about 45 seconds"]
+    async fn unknown_code_reports_the_cause() {
+        let code = new_code().unwrap();
+        let (_guest, mut events, _cursor) = start(Start::Join { code }, "Guest".into()).unwrap();
+        let event = timeout(Duration::from_secs(70), events.recv())
+            .await
+            .unwrap();
+        let Some(Event::Failed(error)) = event else {
+            panic!("expected a failure");
+        };
+        println!("{error}");
+        let cause = error.strip_prefix("No shared PDF found for this code: ");
+        assert!(cause.is_some_and(|cause| !cause.is_empty()));
     }
 }

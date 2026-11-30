@@ -98,7 +98,7 @@ You start with editing control. The other person sees changes as you make them. 
 
 The connection is encrypted. GodPDF connects directly when possible and can use an encrypted relay on different networks. Shared PDFs must be unencrypted at the file level and at most 64 MiB. The host and guest must keep GodPDF running during the session.
 
-On the same Wi-Fi, GodPDF can find the host using the six-digit code without internet access. If you operate a dedicated Iroh relay, set `GODPDF_RELAY_URL` to its HTTPS URL and restart GodPDF on both computers. They still join using the same six-digit code.
+On the same Wi-Fi, GodPDF can find the host using the six-digit code without internet access. If Windows Firewall asks, allow GodPDF on the network type you use: Windows often marks a home network as public. Use the same GodPDF version on both computers. If you operate a dedicated Iroh relay, set `GODPDF_RELAY_URL` to its HTTPS URL and restart GodPDF on both computers. They still join using the same six-digit code.
 
 ## Certificate signatures
 
